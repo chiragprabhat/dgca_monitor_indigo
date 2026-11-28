@@ -87,6 +87,18 @@ After the slot, project transfer was 539,884,112 bytes. Reported compute seconds
 
 Set saved `emailEnabled=false` in Settings and verify the value. The worker rechecks that saved permission before SMTP submission. An attempt already submitted to SMTP may still finish. Between invocations, deploy the same package with `EMAIL_NOTIFICATIONS_ENABLED=false` and clear `NEON_GMAIL_APP_PASSWORD` and `NEON_EMAIL_ACTIVATED_AT` with empty values. Verify the next monitoring run and heartbeat. Keep `NEON_WORKER_ENABLED=true` and the schedule enabled. A later email restart needs a fresh cutoff and separate approval.
 
+### Regulation coverage rollout
+
+On November 28 at 23:42 IST, Neon activated deployment `10` from source revision `cd609f8cf547aa70927da72c1fd6d6fdc34c65e7`. The package SHA-256 is `5e86dec8b19664652097ba3036d023fc3e96d66205c0918e2a23316d92fa1555`. The previous scheduled invocation completed before the upload. The original trigger, Function environment, production connection and approved email settings were preserved. The existing encrypted recovery archive and its manifest were verified.
+
+The Regulation scraper verifies the primary More page's current-list and archive boundaries and retries parse failures within the existing retry budget. A structurally verified current list can contain zero entries. If only the home tab parses, the worker logs `regulation (partial)`, retains the slot claim and skips publication processing and automatic delivery for the cycle. An unverified listing cannot establish that a previously known publication disappeared. The exact response body from the November 28 incident was unavailable.
+
+The first scheduled run on deployment `10` completed at 00:07:17 IST on November 29. Monitoring log `85` recorded one success. The Function ran for 15.647 seconds and verified ten listings in each of the four sections. Both durable claims matched the normalized 18:30 UTC slot and the heartbeat was current. Historical update and notification fingerprints matched the baseline, with 41 updates and three notifications. No new publication qualified for delivery, no journal or delivery claim was created, and no job remained active. Mocked SMTP tests verified eligible delivery and recipient protection. Live delivery awaits an eligible DGCA publication.
+
+Neon finished suspending PostgreSQL at 00:13:46 IST, and the endpoint reported idle at 00:13:50 IST through a control-plane check. The trigger still listed 00:37 IST as its next scheduled run. Both GitHub fallbacks were verified gated off. The live Vercel deployment remained `dpl_B6HXqo8h9rGmK6pF8dGh3RzU2J3M`.
+
+If deployment `10` introduces a verified regression, restore the deployment `9` package built from `a97bcefdf590557108149c5c308c66ec76f9d28f` and verify its SHA-256 `a4dafc61d508df3c8b197925cafbd897d168d593e315cc7a4abcff1bea250ef8` before upload. Upload between completed scheduled invocations and preserve the environment and trigger. A redeployment of that package may receive a new deployment ID. Keep the database and all delivery and slot claims in place. Verify the next scheduled run.
+
 ### Recipient reconciliation and retries
 
 During daily review, compare the latest successful monitoring log with the scheduled slot and the worker heartbeat. For each new eligible publication, match its update ID to the recipient journal and notification history. If no publication qualifies, a successful scrape with unchanged notification history is expected. Investigate a partial result, missing heartbeat, unexpected recipient or attempted historical delivery before requesting any retry. Use the email-only stop for an unexplained send while leaving monitoring available.
