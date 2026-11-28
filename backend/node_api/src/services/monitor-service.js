@@ -56,7 +56,9 @@ export async function checkForUpdates({ scheduledSlot, onScheduledStart } = {}) 
     lock.assertHeld();
     if (!scrapeResult.success) {
       logger.error('Scraping failed', { error: scrapeResult.error });
-      await logMonitoringRun('failed', 0, 0, Date.now() - startTime, scrapeResult.error);
+      // An incomplete snapshot is diagnostic only. Skip publication processing and delivery.
+      const observedItems = sectionResults?.regulation === 'partial' ? scrapeResult.items.length : 0;
+      await logMonitoringRun('failed', observedItems, 0, Date.now() - startTime, scrapeResult.error);
       return { success: false, error: scrapeResult.error, ...(sectionResults && { sectionResults }) };
     }
 

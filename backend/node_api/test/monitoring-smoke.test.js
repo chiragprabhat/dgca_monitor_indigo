@@ -198,8 +198,11 @@ test('the real monitor processes one mocked scrape and leaves email decisions an
   });
 
   const home = t.mock.method(axios, 'request', async () => ({ data: '<html></html>' }));
-  const sections = t.mock.method(axios, 'post', async () => ({
-    data: '<div class="sub-section"><p class="sub-heading">Crew Rest Fixture</p><p class="sub-content">23/11/2026</p></div>'
+  const card = '<div class="sub-section"><p class="sub-heading">Crew Rest Fixture</p><p class="sub-content">23/11/2026</p></div>';
+  const sections = t.mock.method(axios, 'post', async (_url, body) => ({
+    data: body.includes('classification=regulations')
+      ? '<title>Regulation</title><div class="whats-new-right">' + card + '<div id="archiveData"></div></div>'
+      : card
   }));
   t.mock.method(axios, 'get', () => assert.fail('This fixture has no PDF or remote AI requests'));
   t.mock.method(nodemailer, 'createTransport', () => assert.fail('No email transport allowed'));

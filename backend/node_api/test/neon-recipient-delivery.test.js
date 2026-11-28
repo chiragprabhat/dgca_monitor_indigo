@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { checkServerIdentity } from 'node:tls';
 import test from 'node:test';
+import axios from 'axios';
 import nodemailer from 'nodemailer';
 import pg from 'pg';
 
@@ -11,7 +12,7 @@ const [first, second] = ['one@example.invalid', 'two@example.invalid'];
 const recipientList = [first, second];
 const fixtureHost = 'ep-morning-hall-be8rl9fd.c-9.us-east-2.aws.neon.tech';
 
-test('Neon email gate, recipient journal and job recovery on disposable PostgreSQL fixtures', { skip: !fixtureUrl }, async t => {
+async function fixture(t) {
   const url = new URL(fixtureUrl);
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   assert.ok(local || (url.hostname === fixtureHost && url.pathname === '/neondb' &&
@@ -41,7 +42,7 @@ test('Neon email gate, recipient journal and job recovery on disposable PostgreS
   Object.assign(process.env, {
     DATABASE_URL: url.href, DGCA_NEON_RUNTIME: '1', EMAIL_NOTIFICATIONS_ENABLED: 'true', USE_WINDOWS_CERTS: 'false',
     NEON_EMAIL_ACTIVATED_AT: new Date(Date.now() - 60_000).toISOString(),
-    NEON_GMAIL_APP_PASSWORD: 'a'.repeat(16), SUMMARY_PROVIDER: 'basic'
+    NEON_GMAIL_APP_PASSWORD: 'a'.repeat(16), SUMMARY_PROVIDER: 'basic', SCRAPER_RETRY_ATTEMPTS: '1'
   });
   const { closeDatabase, getDatabase, initializeDatabase } = await import('../src/config/database.js');
   cleanFixture = async () => {
@@ -51,6 +52,11 @@ test('Neon email gate, recipient journal and job recovery on disposable PostgreS
   await initializeDatabase();
   const db = getDatabase();
   await db.query(await readFile(new URL('../src/config/deployment.sql', import.meta.url), 'utf8'));
+  return db;
+}
+
+test('Neon email gate, recipient journal and job recovery on disposable PostgreSQL fixtures', { skip: !fixtureUrl }, async t => {
+  const db = await fixture(t);
   const { todayIST } = await import('../src/services/priority-service.js');
   const { sendNotification, testEmailConnection } = await import('../src/services/notification-service.js');
   const { processActionsJob } = await import('../src/services/actions-worker.js');
@@ -179,4 +185,49 @@ test('Neon email gate, recipient journal and job recovery on disposable PostgreS
     assert.equal((await deliver(row, { automatic: false, retry: true })).alreadyAttempted, true);
     assert.equal(submissions.length, sends);
   });
+});
+
+test('partial Regulation coverage preserves records and claims, and a later verified slot recovers',
+  { skip: !fixtureUrl }, async t => {
+    const db = await fixture(t);
+    const id = randomUUID();
+    await db.query(`INSERT INTO updates (id,title,section,publication_date,detected_at,origin)
+      VALUES ($1,'Known Regulation fixture','regulation','2000-01-01','2000-01-01T00:00:00Z','monitor')`, [id]);
+    await db.query("INSERT INTO notifications (update_id,recipient_email,status) VALUES ($1,$2,'sent')", [id, first]);
+    await db.query('INSERT INTO config (key,value) VALUES ($1,$2)',
+      ['neon_email_delivery_v1:' + id, JSON.stringify({ recipients: { [first]: { state: 'accepted' } } })]);
+    t.mock.method(nodemailer, 'createTransport', () => assert.fail('No SMTP transport expected'));
+    const { checkForUpdates } = await import('../src/services/monitor-service.js');
+    const card = '<div class="sub-section"><p class="sub-heading">Regulation fixture</p><p class="sub-content">01/01/2000</p></div>';
+    const newTitle = 'Recovered Regulation fixture';
+    const verified = '<title>Regulation</title><div class="whats-new-right">' +
+      card.replace('Regulation fixture', newTitle) + '<div id="archiveData"></div></div>';
+    let showsMore = false;
+    t.mock.method(axios, 'post', async (_url, body) => ({
+      data: body.includes('classification=regulations') ? (showsMore ? verified : '<html>Unavailable</html>') : card
+    }));
+    t.mock.method(axios, 'request', async ({ method, url }) => ({
+      data: method === 'post' && url.includes('Regulation')
+        ? { contents: ['Fallback only'], startDate: ['01/01/2000'] } : '<html></html>'
+    }));
+    const snapshot = async () => ({
+      updates: await db.prepare('SELECT to_jsonb(updates) AS row FROM updates ORDER BY id').all(),
+      notifications: await db.prepare('SELECT to_jsonb(notifications) AS row FROM notifications ORDER BY id').all(),
+      delivery: await db.prepare("SELECT key,value FROM config WHERE key LIKE 'neon_email_delivery_v1:%' ORDER BY key").all()
+    });
+    const before = await snapshot();
+    const slot = '2026-11-28T05:30:00.000Z';
+    const partial = await checkForUpdates({ scheduledSlot: slot });
+    assert.equal(partial.success, false);
+    assert.equal(partial.sectionResults.regulation, 'partial');
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual(await db.prepare('SELECT status,items_found,items_new,error_message FROM monitoring_logs ORDER BY id DESC LIMIT 1').get(),
+      { status: 'failed', items_found: 4, items_new: 0, error_message: 'DGCA sections incomplete: regulation (partial)' });
+    assert.equal((await checkForUpdates({ scheduledSlot: slot })).reason, 'Slot already claimed');
+    showsMore = true;
+    const recovered = await checkForUpdates({ scheduledSlot: '2026-11-28T06:00:00.000Z' });
+    assert.equal(recovered.success, true);
+    assert.equal(recovered.sectionResults.regulation, 1);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM updates WHERE title=$1').get(newTitle)).n, 1);
+    assert.equal((await db.prepare("SELECT count(*) AS n FROM updates WHERE title='Fallback only'").get()).n, 0);
 });

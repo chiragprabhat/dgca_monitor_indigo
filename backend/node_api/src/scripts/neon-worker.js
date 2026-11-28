@@ -66,7 +66,7 @@ export function createScheduledHandler({ enabled, triggerId, execute, clock = Da
         rssBytes: process.memoryUsage.rss() };
       if (!outcome.monitoring?.success) {
         console.error(JSON.stringify({ worker: 'neon', slot: new Date(time).toISOString(),
-          outcome: 'monitoring-failed', ...usage }));
+          outcome: 'monitoring-failed', sections: outcome.monitoring?.sectionResults, ...usage }));
         return reply('monitoring-failed');
       }
       console.log(JSON.stringify({ worker: 'neon', slot: new Date(time).toISOString(),

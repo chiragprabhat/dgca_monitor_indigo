@@ -13,8 +13,8 @@ const RETRY_ATTEMPTS = parseInt(process.env.SCRAPER_RETRY_ATTEMPTS || '3');
 // server-rendered HTML; Regulation and Guidance panes are empty placeholders that
 // the page fills on tab click via ajaxCallService('<name>') in commonDynamic.js.
 // Each tab's "More" page (a form POST) lists its current items, then the
-// "Archived" ones in a hidden #archiveData block. It shows far more than the 3
-// items on the home page, so it is the primary source; the home page is the fallback.
+// "Archived" ones in a hidden #archiveData block. The home tab may show fewer
+// items. For Regulation it is a diagnostic fallback with unverified coverage.
 const SECTIONS = {
   tenders: { paneId: 'tenders', more: { actionVal: 'viewAllTenderService', classification: '' } },
   announcements: { paneId: 'announcement', more: { actionVal: 'viewAllService', classification: 'announcement' } },
@@ -56,6 +56,7 @@ async function fetchWithRetry(url, method = 'get', attempt = 1) {
 export async function scrapeAllSections({ strict = false } = {}) {
   const startTime = Date.now();
   const sectionResults = strict ? Object.fromEntries(SECTION_KEYS.map(key => [key, 'unverified'])) : {};
+  let regulationCoverageUnverified = false;
 
   try {
     const html = await fetchWithRetry(DGCA_BASE_URL);
@@ -63,21 +64,24 @@ export async function scrapeAllSections({ strict = false } = {}) {
     const allUpdates = [];
 
     for (const [sectionKey, config] of Object.entries(SECTIONS)) {
+      const verifyRegulation = sectionKey === 'regulation';
       let items;
       try {
-        const current = (await fetchMoreList(sectionKey, { strict })).filter(i => !i.inArchive);
-        if (current.length) {
+        const current = (await fetchMoreList(sectionKey, { strict, verifyRegulation })).filter(i => !i.inArchive);
+        if (current.length || verifyRegulation) {
           sectionResults[sectionKey] = current.length;
           allUpdates.push(...current);
           continue;
         }
         logger.warn(`${sectionKey}: "More" list was empty - falling back to the home page tab`);
       } catch (error) {
+        checkWorkerDeadline();
         logger.warn(`${sectionKey}: could not read the "More" list - falling back to the home page tab`, { error: error.message });
       }
+      regulationCoverageUnverified ||= verifyRegulation;
       try {
         if (config.ajaxClassification) {
-          items = await fetchAjaxTab(sectionKey, config.ajaxClassification, strict);
+          items = await fetchAjaxTab(sectionKey, config.ajaxClassification, strict || verifyRegulation);
         } else {
           const $pane = $(`.tab-pane#${config.paneId}`);
           if ($pane.length === 0) {
@@ -93,17 +97,20 @@ export async function scrapeAllSections({ strict = false } = {}) {
         continue;
       }
 
-      sectionResults[sectionKey] = items.length;
+      sectionResults[sectionKey] = verifyRegulation ? 'partial' : items.length;
       allUpdates.push(...items);
+      if (verifyRegulation) {
+        logger.warn(`regulation: home page returned ${items.length} listings with unverified full-list coverage`);
+      }
       if (items.length === 0) {
         logger.warn(`${sectionKey}: tab contained no publications`);
       }
     }
 
     const duration = Date.now() - startTime;
-    logger.info(`Scraping completed in ${duration}ms, found ${allUpdates.length} publications`, sectionResults);
+    logger.info(`Parsed ${allUpdates.length} DGCA listings in ${duration}ms`, sectionResults);
 
-    if (strict) {
+    if (strict || regulationCoverageUnverified) {
       const failed = SECTION_KEYS.filter(key => !Number.isSafeInteger(sectionResults[key]) || sectionResults[key] < 0);
       return {
         success: failed.length === 0, items: allUpdates, sectionResults, duration,
@@ -222,7 +229,7 @@ async function fetchAjaxTab(sectionKey, classification, strict) {
 }
 
 // Every publication on a tab's "More" page, current and archived (inArchive: true).
-export async function fetchMoreList(sectionKey, { strict = false } = {}) {
+export async function fetchMoreList(sectionKey, { strict = false, verifyRegulation = false } = {}) {
   const config = SECTIONS[sectionKey];
   if (!config) throw new Error(`Unknown section ${sectionKey}`);
   const body = new URLSearchParams({
@@ -243,17 +250,37 @@ export async function fetchMoreList(sectionKey, { strict = false } = {}) {
         }
       });
       html = response.data;
+      if (verifyRegulation) return parseMoreList(html, sectionKey, { strict: true, verifyRegulation });
       break;
     } catch (error) {
       if (attempt >= RETRY_ATTEMPTS) throw error;
+      checkWorkerDeadline();
+      if (verifyRegulation) logger.warn(`regulation: retrying the "More" list (${attempt}/${RETRY_ATTEMPTS})`, { error: error.message });
       await workerDelay(Math.pow(2, attempt) * 1000);
     }
   }
+  return parseMoreList(html, sectionKey, { strict });
+}
 
+function parseMoreList(html, sectionKey, { strict, verifyRegulation = false }) {
+  if (typeof html !== 'string') throw new Error('Unexpected "More" response type');
   const $ = load(html);
+  let blocks = $('.sub-section');
+  if (verifyRegulation) {
+    // Validate the current-list container and archive boundary before accepting even zero current rows.
+    const archive = $('#archiveData');
+    const list = archive.parent('.whats-new-right');
+    if (clean($('title').text()) !== 'Regulation') throw new Error('Unexpected Regulation "More" page title');
+    if (archive.length !== 1 || list.length !== 1) throw new Error('Missing or ambiguous Regulation "More" list boundary');
+    if (list.children().not('.sub-section, button, br, #archiveData').length ||
+        list.contents().toArray().some(node => node.type === 'text' && clean(node.data))) {
+      throw new Error('Unrecognized Regulation "More" list structure');
+    }
+    blocks = list.children('.sub-section');
+  }
   const detectedAt = new Date().toISOString();
   const items = [];
-  $('.sub-section').each((_, el) => {
+  blocks.each((_, el) => {
     const $block = $(el);
     const inArchive = $block.closest('#archiveData').length > 0;
     if (strict && inArchive) return;
@@ -278,7 +305,7 @@ export async function fetchMoreList(sectionKey, { strict = false } = {}) {
       inArchive
     });
   });
-  if (items.length === 0) throw new Error('no publications found on the "More" page - layout may have changed');
+  if (items.length === 0 && !verifyRegulation) throw new Error('no publications found on the "More" page - layout may have changed');
   return items;
 }
 

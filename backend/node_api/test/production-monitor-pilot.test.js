@@ -153,16 +153,40 @@ test('unrelated writes are detected by post-run reconciliation', async () => {
 test('strict portal parsing distinguishes legitimate empty sections from malformed content', async t => {
   const card = '<div class="sub-section"><p class="sub-heading">Synthetic test</p><p class="sub-content">26/11/2026</p></div>';
   const home = '<div class="tab-pane" id="tenders"></div><div class="tab-pane" id="announcement"></div>';
-  t.mock.method(axios, 'post', async (_url, body) => ({ data: body.includes('viewAllTenderService') ? card : '<html></html>' }));
+  const more = current => '<title>Regulation</title><div class="whats-new-right">' + current +
+    '<button>Archived</button><br><div id="archiveData">' + card + '</div></div>';
+  let regulation = [more('')];
+  let reads = 0;
+  t.mock.method(axios, 'post', async (_url, body) => ({
+    data: body.includes('classification=regulations') ? (regulation[reads++] ?? regulation.at(-1))
+      : body.includes('viewAllTenderService') ? card : '<html></html>'
+  }));
   const request = t.mock.method(axios, 'request', async ({ method }) => ({ data: method === 'get' ? home : { contents: [] } }));
   const complete = await scrapeAllSections({ strict: true });
   assert.equal(complete.success, true);
   assert.deepEqual(complete.sectionResults, sections);
+  regulation = ['<html>Temporary service response</html>', more(card.repeat(2))];
+  reads = 0;
+  const recovered = await scrapeAllSections({ strict: true });
+  assert.equal(recovered.success, true);
+  assert.equal(recovered.sectionResults.regulation, 2);
+  assert.equal(reads, 2);
+
+  regulation = [more('<ul><li>Changed layout</li></ul>')];
+  reads = 0;
+  request.mock.mockImplementation(async ({ method, url }) => ({ data: method === 'get' ? home :
+    url.includes('Regulation') ? { contents: ['Fallback fixture'], startDate: ['26/11/2026'] } : { contents: [] } }));
+  const fallback = await scrapeAllSections({ strict: true });
+  assert.equal(fallback.success, false);
+  assert.equal(fallback.sectionResults.regulation, 'partial');
+  assert.match(fallback.error, /regulation \(partial\)/);
+  assert.equal(fallback.items.filter(item => item.section === 'regulation').length, 1);
+
   request.mock.mockImplementation(async ({ method, url }) => ({ data: method === 'get' ? home :
     url.includes('Regulation') ? { contents: ['Synthetic with invalid date'], startDate: ['?'] } : { contents: [] } }));
   const partial = await scrapeAllSections({ strict: true });
   assert.equal(partial.success, false);
   assert.equal(partial.sectionResults.regulation, 'error');
   assert.equal(partial.sectionResults.guidance, 0);
-  assert.equal((await scrapeAllSections()).success, true);
+  assert.equal((await scrapeAllSections()).success, false);
 });

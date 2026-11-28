@@ -47,6 +47,9 @@ function portal(t) {
     return { data: url.includes('Regulation') && source.badRegulation ? { changed: true } : { contents: [] } };
   });
   t.mock.method(axios, 'post', async (_url, body) => {
+    if (body.includes('classification=regulations') && !source.badRegulation) {
+      return { data: '<title>Regulation</title><div class="whats-new-right"><div id="archiveData"></div></div>' };
+    }
     const title = body.includes('classification=announcement') ? source.title
       : body.includes('viewAllTenderService') ? source.tenderTitle : null;
     return { data: title ? '<div class="sub-section"><p class="sub-heading"><a onclick="pdfDownload(\'fixture-id\')">' +
