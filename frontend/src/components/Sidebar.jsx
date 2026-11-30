@@ -16,7 +16,7 @@ function Sidebar({ activePage, onPageChange, isOpen }) {
     },
     {
       id: 'search',
-      label: 'Search Documents',
+      label: 'Search in Documents',
       description: 'Search inside every PDF'
     },
     {

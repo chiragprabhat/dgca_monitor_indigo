@@ -6,7 +6,7 @@ import { parseDbTime } from '../api'
 const PAGE_TITLES = {
   overview: { title: 'Overview', subtitle: 'Executive dashboard & regulatory intelligence' },
   updates: { title: 'DGCA Updates', subtitle: 'Browse and search publications' },
-  search: { title: 'Search Documents', subtitle: 'Search inside every stored DGCA PDF' },
+  search: { title: 'Search in Documents', subtitle: 'Search the text of a locally selected PDF' },
   comparison: { title: 'Document Comparison', subtitle: 'Compare two documents' },
   impact: { title: 'Impact & Actions', subtitle: 'Review priorities and recommendations' },
   activity: { title: 'Activity Log', subtitle: 'Checks, emails and settings changes' },

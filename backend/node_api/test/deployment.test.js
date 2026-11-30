@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import pg from 'pg';
 import { createAccessPolicy } from '../src/config/access.js';
 
 function samplePdf() {
@@ -50,17 +51,26 @@ test('production access fails closed with missing operator credentials or a shar
 });
 
 const testDatabase = process.env.TEST_DATABASE_URL;
-test('production HTTP access, scheduled slots and notification claims on PostgreSQL', { skip: !testDatabase }, async () => {
+test('production HTTP access, scheduled slots and notification claims on PostgreSQL', { skip: !testDatabase }, async t => {
   const target = new URL(testDatabase);
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(target.hostname),
     'Express deployment tests require a disposable loopback PostgreSQL database');
+  const admin = new pg.Client(target.toString());
+  await admin.connect();
+  const schema = 'http_fixture_' + randomUUID().replaceAll('-', '');
+  t.after(async () => {
+    try { await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE'); }
+    finally { await admin.end(); }
+  });
+  await admin.query('CREATE SCHEMA ' + schema);
+  target.searchParams.set('options', '-c search_path=' + schema);
   const origin = 'https://monitor.example.test';
   const password = randomUUID();
   const triggerToken = randomUUID();
   Object.assign(process.env, {
     NODE_ENV: 'production',
     HOST: '127.0.0.1',
-    DATABASE_URL: testDatabase,
+    DATABASE_URL: target.toString(),
     FRONTEND_URL: origin,
     API_OPERATOR_USERNAME: 'operator',
     API_OPERATOR_PASSWORD: password,
@@ -93,11 +103,16 @@ test('production HTTP access, scheduled slots and notification claims on Postgre
     return { data: '<html></html>' };
   };
   axios.get = async () => ({ data: pdf, headers: { 'content-type': 'application/pdf' } });
-  axios.post = async (_url, body) => ({
-    data: body.includes('fetchRulebookContentDtlsList')
-      ? '<table><tr><td colspan="5">SERIES A Test</td></tr><tr><td><a data-url="dynamicPdf/car-test">PART I</a></td><td>Issue 1</td><td>Crew Rest</td><td></td><td></td></tr></table>'
-      : '<div class="sub-section"><p class="sub-heading">Crew Rest Verification Notice</p><p class="sub-content">23/11/2026</p></div>'
-  });
+  axios.post = async (_url, body) => {
+    if (body.includes('fetchRulebookContentDtlsList')) {
+      return { data: '<table><tr><td colspan="5">SERIES A Test</td></tr><tr><td><a data-url="dynamicPdf/car-test">PART I</a></td><td>Issue 1</td><td>Crew Rest</td><td></td><td></td></tr></table>' };
+    }
+    const today = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata' }).format(new Date());
+    const card = `<div class="sub-section"><p class="sub-heading">Crew Rest Verification Notice</p><p class="sub-content">${today}</p></div>`;
+    return { data: body.includes('classification=regulations')
+      ? '<title>Regulation</title><div class="whats-new-right">' + card + '<div id="archiveData"></div></div>'
+      : card };
+  };
   nodemailer.createTransport = () => ({ sendMail: async () => ({ messageId: `fixture-${++sends}` }) });
 
   const { default: app } = await import('../src/index.js');

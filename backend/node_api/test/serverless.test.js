@@ -119,10 +119,11 @@ test('Vercel handler and direct worker share durable, authenticated PostgreSQL o
       carReads++;
       return { data: '<table><tr><td colspan="5">SERIES A Test</td></tr><tr><td><a data-url="dynamicPdf/car-test">PART I</a></td><td>Issue 1</td><td>Crew Rest</td><td></td><td></td></tr></table>' };
     }
-    return { data: archiving
-        ? '<div id="archiveData"><div class="sub-section"><p class="sub-heading">Archived Crew Fixture</p><p class="sub-content">10/10/2025</p></div></div>'
-        : '<div class="sub-section"><p class="sub-heading">Crew Rest Fixture</p><p class="sub-content">23/11/2026</p></div>'
-    };
+    if (archiving) return { data: '<div id="archiveData"><div class="sub-section"><p class="sub-heading">Archived Crew Fixture</p><p class="sub-content">10/10/2025</p></div></div>' };
+    const card = '<div class="sub-section"><p class="sub-heading">Crew Rest Fixture</p><p class="sub-content">23/11/2026</p></div>';
+    return { data: body.includes('classification=regulations')
+      ? '<title>Regulation</title><div class="whats-new-right">' + card + '<div id="archiveData"></div></div>'
+      : card };
   };
   axios.get = async () => ({ data: pdf, headers: { 'content-type': 'application/pdf' } });
   const interrupted = await enqueueJob('test-email');

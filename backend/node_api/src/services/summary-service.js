@@ -4,6 +4,7 @@ import { monitoringSmokeTest } from '../config/monitoring-smoke-context.js';
 import { createLogger } from '../utils/logger.js';
 import { classifyPriority, extractDeadline } from './priority-service.js';
 import { getSettings } from './settings-service.js';
+import { isBasicSummarySentence } from './basic-summary-text.js';
 
 const logger = createLogger('summary-service');
 
@@ -230,8 +231,7 @@ function extractiveSummary(text) {
     .replace(/^[A-Z][A-Z&]+(\s[A-Z][A-Z&]+){0,4}\s(?=[A-Z][a-z])/, '');
   const sentences = (body.match(/[^.!?]{40,}?[.!?](?=\s|$)/g) || [])
     .map(s => s.trim())
-    .filter(s => !/^(government of india|office of|file no|dated?|page \d)/i.test(s))
-    .filter(s => !/…{2,}|\.{4,}|_{3,}/.test(s) && /^[A-Z(“"']/.test(s))
+    .filter(isBasicSummarySentence)
     .slice(0, 2);
   if (!subject && sentences.length === 0) return '';
 

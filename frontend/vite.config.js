@@ -1,4 +1,5 @@
-import { defineConfig, loadEnv } from 'vite'
+import { fileURLToPath } from 'node:url'
+import { defineConfig, loadEnv, searchForWorkspaceRoot } from 'vite'
 import react from '@vitejs/plugin-react'
 
 export default defineConfig(({ command, mode }) => {
@@ -17,7 +18,11 @@ export default defineConfig(({ command, mode }) => {
   return {
     plugins: [react()],
     define: { __DGCA_SERVERLESS__: JSON.stringify(process.env.VERCEL === '1') },
-    server: localServer,
+    server: {
+      ...localServer,
+      fs: { allow: [searchForWorkspaceRoot(process.cwd()),
+        fileURLToPath(new URL('../backend/node_api/src/services/basic-summary-text.js', import.meta.url))] }
+    },
     preview: localServer,
     build: {
       outDir: 'dist',
