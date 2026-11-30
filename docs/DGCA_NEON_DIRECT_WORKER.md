@@ -115,6 +115,18 @@ An interrupted SMTP claim stays ambiguous. Review Gmail Sent, available SMTP evi
 
 An operator may request one retry for definitively transient failures through the updated authenticated endpoint `POST /api/notifications/test/<update-id>` with JSON `{"retry":true}`. Wait at least five minutes, keep both email gates enabled, and retry within the same IST eligibility day. Only a still-configured recipient with a recorded transient rejection and exactly one prior attempt qualifies. Authentication failures and permanent rejections require investigation. Recovered interrupted email jobs fail closed and are never requeued automatically. Preserve historical notification rows and all original claims.
 
+## Browser PDF search and comparison
+
+On November 30, 2026, source revision `e5157be9914a2d14920f56fb895eb1308f609113` was built as Vercel deployment `dpl_BTQrE3oMr2WXL6dXACS7kCB6Epdt`. The staged application passed authenticated checks against production before promotion. The live domain `dgcamonitorindigo.vercel.app` was verified through the Vercel alias API. The previous deployment `dpl_B6HXqo8h9rGmK6pF8dGh3RzU2J3M` is the website rollback target. Use `vercel rollback dpl_B6HXqo8h9rGmK6pF8dGh3RzU2J3M --scope chirag-prabhats-projects --yes` if rollback is required, then verify the alias, protected API and dashboard heartbeat.
+
+The Search in Documents and Two Documents views process selected PDFs in a browser PDF.js worker. The bytes are released after extraction and the extracted text, summaries and results stay in page memory. Ready documents expire after 60 minutes. Removing or replacing either file immediately clears its associated results. There is no server-side retention for these views. The CAR Section 8 workflow continues to use the existing API and worker. No database migration or Neon worker deployment was required.
+
+The release passed the Vercel build, six frontend unit tests and 64 backend regressions on disposable PostgreSQL. Production Chrome verification used synthetic files and a request guard that blocked writes and job-creating requests. It covered the 40 MiB file boundary, search highlighting, page references, independent summaries, clause comparison, detailed text differences, removal and controlled-clock expiration. It also checked the dashboard, updates, CAR library, impact, activity, settings, notification history and review history.
+
+Before-and-after production fingerprints matched for stored uploads, upload sessions, chunks and upload or comparison jobs. Each count was zero. Unauthenticated settings requests returned HTTP 401. Neon deployment `10` recorded successful 30-minute runs, and the production settings retained both approved recipients and enabled email. As of the release check, no monitored publication had been detected since the email activation cutoff, so first live delivery remains pending.
+
+Image-only PDFs require OCR before use. The comparison is deterministic and highlights uncertain matches for manual review. Formatting, tables and multi-column extraction can affect the result. The browser caps processing at 1,500 pages, four million extracted characters and two minutes.
+
 ## Budget and notification checks
 
 For 1,440 monthly slots, a five-minute idle tail at 0.25 CU adds 30 PostgreSQL CU-hours before worker runtime. Before the visibility optimization, the dashboard polled status every 30 seconds and updates every 60 seconds. Any sustained interval of database traffic below the suspend delay can keep the endpoint awake and drive the minimum to 180 CU-hours per month. Monitor account usage and endpoint state together.
