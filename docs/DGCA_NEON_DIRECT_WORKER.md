@@ -131,6 +131,14 @@ The next natural cycle resumes eligible unsent work. A definitively rejected rec
 
 Deployment `11` applies the rollout cutoff to both scheduled alerts and manual email jobs, and checks eligibility again while holding the recipient claim lock. It has no historical recovery entry point. The operator's approval of the December 10 alert did not create a delivery attempt. A fresh production read found no journal, history row, delivery claim or manual email job for the publication. Recovery requires a separately reviewed worker revision with a one-time authorization scoped to the exact publication and both recipients. Leave automatic eligibility, monitoring and delivery journals intact.
 
+### One-time December 10 recovery
+
+The recovery revision accepts a bodyless authenticated POST to `/recover-december-10` only while the short-lived operator capability is valid. The SHA-256 digest and expiry are the only recovery environment settings. The worker verifies the production branch and connection and takes the existing monitoring lock. It looks up the exact approved publication and verifies the original date, detection time, title, saved recipient pair and email gates. It fetches the official PDF and requires a valid attachment within the 15 MiB limit. The message uses the existing Gmail service, includes the stored summary and labels it as metadata when the original PDF has no extractable text.
+
+Before SMTP, the worker locks the update and verifies that no notification history, recipient journal or earlier delivery claim exists. It consumes the recovery authorization in the same transaction that creates the existing recipient journal. The original activation and rollout cutoffs still govern both scheduled alerts and ordinary manual jobs. The recovery journal records the attempted message ID, submission timestamp and outcome for each recipient, and notification history records each recipient separately. A declined, ambiguous, interrupted or partly accepted recovery is never retried automatically. Inspect the journal even if the HTTP response is lost. Never clear the claim or replay the request to reconcile a delivery.
+
+Deploy only between slots. Verify the first scheduled invocation and heartbeat before submitting the one authorized request. After the attempt, confirm the journal is consumed and verify the next scheduled invocation. If the revision affects ordinary monitoring, restore the archived deployment `11` ZIP with SHA-256 `9f8d689602d42656a298acee3edb933b0e7322ee1dc7d5714924422896d95fbf` and clear the two recovery environment keys while retaining the original trigger and email cutoffs. Preserve the journal and notification history even after rollback. Gmail SMTP acceptance and inbox receipt are separate checks.
+
 ### Scheduled production verification
 
 | December 14 slot (IST) | Successful log and heartbeat | Tenders / Announcements / Regulation / Guidance | Function wall time | PostgreSQL idle observed (IST) |

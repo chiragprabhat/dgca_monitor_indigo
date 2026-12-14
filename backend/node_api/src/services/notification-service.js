@@ -8,7 +8,9 @@ import { formatDate } from './summary-service.js';
 import { getSettings } from './settings-service.js';
 import { getTrustedCAs } from '../utils/system-ca.js';
 import { parseRevision } from './revision-service.js';
-import { activationTime, claimRecipients, classifyDelivery, detectionPolicyTime, eligiblePublication, recordDelivery, savedEmailEnabled } from './recipient-delivery-service.js';
+import { activationTime, claimRecipients, classifyDelivery, decemberRecovery, detectionPolicyTime, eligibleDecemberRecovery, eligiblePublication, recordDelivery, recoveryRecipients, savedEmailEnabled } from './recipient-delivery-service.js';
+import { downloadPdf } from './pdf-service.js';
+import { withinWorkerDeadline } from './worker-deadline.js';
 
 const logger = createLogger('notification-service');
 
@@ -173,8 +175,26 @@ export async function sendNotification(update, { analysis, pdf, automatic, retry
   }
 }
 
-async function sendTrackedNotification(update, { analysis, pdf, automatic, retry, assertHeld }) {
-  if (!await isEmailEnabled() || !eligiblePublication(update, activationTime())) {
+export async function recoverDecemberAlert({ assertHeld }) {
+  const update = await getDatabase().prepare('SELECT * FROM updates WHERE id=$1').get(decemberRecovery.id);
+  if (!eligibleDecemberRecovery(update, activationTime()) || !await isEmailEnabled()) return { skipped: true };
+  // The read-only asset fetch is bounded and may not redirect outside the official DGCA host.
+  const pdf = await withinWorkerDeadline(20_000, () => downloadPdf(decemberRecovery.pdf, {
+    beforeRedirect: options => {
+      if (options.protocol !== 'https:' || options.hostname !== 'www.dgca.gov.in') throw new Error('Unapproved PDF redirect');
+    },
+  }));
+  if (pdf.buffer.subarray(0, 5).toString() !== '%PDF-' || pdf.buffer.length > 15 * 1024 * 1024) {
+    throw new Error('Recovery requires the verified PDF within the attachment limit');
+  }
+  const analysis = { summary: update.summary, metadataOnly: !update.pdf_text?.trim() };
+  return sendTrackedNotification({ ...update, pdf_urls: JSON.stringify([decemberRecovery.pdf]) },
+    { analysis, pdf, recovery: true, assertHeld });
+}
+
+async function sendTrackedNotification(update, { analysis, pdf, automatic, retry, assertHeld, recovery = false }) {
+  const eligible = () => recovery ? eligibleDecemberRecovery(update, activationTime()) : eligiblePublication(update, activationTime());
+  if (!await isEmailEnabled() || !eligible()) {
     return { success: false, skipped: true, error: 'Email is disabled or publication is outside the activation window' };
   }
   if (automatic && retry && detectionPolicyTime(activationTime()) === null) {
@@ -182,37 +202,47 @@ async function sendTrackedNotification(update, { analysis, pdf, automatic, retry
   }
   const settings = await getSettings();
   const recipients = [...new Set(settings.recipients.map(address => address.toLowerCase()))];
+  if (recovery && !recoveryRecipients(settings.recipients)) return { skipped: true };
   if (!recipients.length || recipients.some(address => !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(address))) {
     return { success: false, error: 'Invalid recipient configuration' };
   }
   const smtp = await initializeEmailService();
   if (!smtp) return { success: false, error: 'Email service is unavailable' };
-  const email = renderEmail(update, analysis);
-  const { attachments } = pdfAttachments(pdf, settings.attachPdf, 15 * 1024 * 1024);
+  const email = renderEmail(update, analysis, recovery);
+  const { attachments } = pdfAttachments(pdf, recovery || settings.attachPdf, 15 * 1024 * 1024);
+  if (recovery && attachments.length !== 1) throw new Error('Recovery attachment unavailable');
   assertHeld?.();
-  const attempt = await claimRecipients(update.id, recipients, activationTime(), retry);
+  const attempt = await claimRecipients(update.id, recipients, activationTime(), retry, Date.now(), recovery);
   if (!attempt) return { success: false, alreadyAttempted: true, error: 'No eligible unclaimed recipients' };
 
   let info;
   let error;
   assertHeld?.();
-  if (!await isEmailEnabled() || !eligiblePublication(update, activationTime())) {
+  if (!await isEmailEnabled() || !eligible() || (recovery && !recoveryRecipients((await getSettings()).recipients))) {
     const blocked = Object.fromEntries(attempt.addresses.map(address => [address, { state: 'rejected', retryable: false }]));
     await recordDelivery(update.id, attempt, blocked);
     return { success: false, skipped: true, tracked: true, error: 'Email permission was withdrawn before submission' };
   }
+  const submittedAt = recovery ? new Date().toISOString() : undefined;
+  const durableMessageId = attempt.ledger.recovery?.messageId;
+  if (recovery) assertHeld();
   try {
     info = await smtp.sendMail({
       from: { name: senderName(), address: gmailSender },
       to: attempt.addresses, envelope: { from: gmailSender, to: attempt.addresses },
-      subject: email.subject, html: email.html, text: email.text, attachments
+      subject: email.subject, html: email.html, text: email.text, attachments,
+      ...(recovery && { messageId: durableMessageId })
     });
   } catch (failure) {
     error = failure;
   }
   const smtpCode = SAFE_SMTP_CODES.has(error?.code) ? error.code : undefined;
-  const result = await recordDelivery(update.id, attempt, classifyDelivery(attempt.addresses, info, error), smtpCode);
-  return { ...result, tracked: true, ...(result.success ? {} : { error: 'One or more recipients require delivery review' }) };
+  const messageId = recovery && /^<[!-;=?-~]+@[!-;=?-~]+>$/.test(info?.messageId ?? '') && info.messageId.length <= 254
+    ? info.messageId : durableMessageId;
+  const submission = recovery ? { submittedAt, messageId } : undefined;
+  const result = await recordDelivery(update.id, attempt, classifyDelivery(attempt.addresses, info, error), smtpCode, submission);
+  return { ...result, ...submission, ...(recovery && { subject: email.subject }), tracked: true,
+    ...(result.success ? {} : { error: 'One or more recipients require delivery review' }) };
 }
 
 const SAFE_SMTP_CODES = new Set(['EAUTH', 'ECONNECTION', 'ECONNREFUSED', 'ECONNRESET', 'EENVELOPE',
@@ -273,7 +303,7 @@ export async function sendEmailDeliverySmokeTest({ appPassword, pdf, claimDelive
   }
 }
 
-export function renderEmail(update, analysis) {
+export function renderEmail(update, analysis, recovery = false) {
   const sectionName = SECTION_NAMES[update.section] || update.section;
   const priority = analysis?.priority || update.priority || 'medium';
   const style = PRIORITY_STYLE[priority] || PRIORITY_STYLE.medium;
@@ -300,7 +330,8 @@ export function renderEmail(update, analysis) {
     ? `${revision.stats.added} sentence${revision.stats.added === 1 ? '' : 's'} added, ${revision.stats.removed} removed (${revision.stats.similarity}% unchanged)`
     : '';
 
-  const subject = `[${priority.toUpperCase()}] DGCA ${sectionName}: ${truncate(update.title, 110)}`;
+  const subject = recovery ? `Delayed DGCA Alert: ${update.title}`
+    : `[${priority.toUpperCase()}] DGCA ${sectionName}: ${truncate(update.title, 110)}`;
 
   const row = (label, value) => value ? `
               <tr>
@@ -317,7 +348,7 @@ export function renderEmail(update, analysis) {
     <table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" bgcolor="#FFFFFF" style="width:640px;max-width:640px;background-color:#FFFFFF;border:1px solid #E5E7EB;font-family:Segoe UI,Arial,Helvetica,sans-serif;">
       <tr><td bgcolor="#002060" style="background-color:#002060;padding:16px 24px;">
         <span style="font-size:13px;color:#BFD4EE;letter-spacing:1px;">DGCA REGULATORY INTELLIGENCE</span><br>
-        <span style="font-size:20px;font-weight:bold;color:#FFFFFF;">New ${esc(sectionName)} publication</span>
+        <span style="font-size:20px;font-weight:bold;color:#FFFFFF;">${recovery ? 'Delayed regulatory notification' : `New ${esc(sectionName)} publication`}</span>
       </td></tr>
       <tr><td bgcolor="${style.bg}" style="background-color:${style.bg};padding:10px 24px;">
         <span style="font-size:14px;font-weight:bold;color:#FFFFFF;letter-spacing:1px;">${style.label}</span>
@@ -379,6 +410,7 @@ export function renderEmail(update, analysis) {
 </html>`;
 
   const text = [
+    recovery ? 'Delayed regulatory notification' : null,
     `${style.label}${reason ? ` - ${reason}` : ''}`,
     '',
     update.title,

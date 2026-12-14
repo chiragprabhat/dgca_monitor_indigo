@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+
 const production = {
   project: 'tiny-sea-21255890',
   branch: 'br-gentle-bread-beix3pqb',
@@ -89,7 +91,7 @@ function enabled() {
     process.env.DGCA_MONITOR_ENABLED === 'false';
 }
 
-async function execute(time) {
+async function withVerifiedProductionDatabase(run) {
   const url = new URL(process.env.DATABASE_URL_UNPOOLED);
   if (url.protocol !== 'postgresql:' || url.hostname !== production.host || url.pathname !== '/neondb' ||
       decodeURIComponent(url.username) !== production.role || !url.password || url.hash ||
@@ -108,13 +110,59 @@ async function execute(time) {
     if (settings.intervalMinutes !== 30 || settings.summaryProvider !== 'basic') {
       throw new Error('Worker monitoring configuration is not approved');
     }
-    const { runNeonWorker } = await import('../services/actions-worker.js');
-    return await runNeonWorker(time);
+    return await run();
   } finally {
     await closeDatabase();
   }
 }
 
-export default { fetch: createScheduledHandler({
-  enabled, triggerId: () => process.env.NEON_WORKER_TRIGGER_ID, execute,
-}) };
+const schedule = createScheduledHandler({
+  enabled, triggerId: () => process.env.NEON_WORKER_TRIGGER_ID,
+  execute: time => withVerifiedProductionDatabase(async () => {
+    const { runNeonWorker } = await import('../services/actions-worker.js');
+    return runNeonWorker(time);
+  }),
+});
+
+export function recoveryAuthorized(request, env = process.env, now = Date.now()) {
+  const expected = env.NEON_DECEMBER_RECOVERY_SHA256;
+  const token = request.headers.get('authorization')?.match(/^Bearer ([A-Fa-f0-9]{64})$/)?.[1];
+  const expires = Date.parse(env.NEON_DECEMBER_RECOVERY_EXPIRES_AT);
+  return request.method === 'POST' && !request.body && !!token && /^[a-f0-9]{64}$/.test(expected ?? '') &&
+    Number.isFinite(expires) && expires > now && expires - now <= 3_600_000 &&
+    timingSafeEqual(createHash('sha256').update(token).digest(), Buffer.from(expected, 'hex'));
+}
+
+let recoveryOrScheduleBusy = false;
+export default { async fetch(request) {
+  const recovery = new URL(request.url).pathname === '/recover-december-10';
+  if (recovery && (!enabled() || !recoveryAuthorized(request))) {
+    return Response.json({ result: 'unauthorized' }, { status: 401 });
+  }
+  // One Neon isolate shares its database pool across requests.
+  if (recoveryOrScheduleBusy) return Response.json({ result: 'busy' }, { status: 503 });
+  recoveryOrScheduleBusy = true;
+  try {
+    if (!recovery) return await schedule(request);
+    const result = await withVerifiedProductionDatabase(async () => {
+      const { acquireMonitoringLock } = await import('../config/database.js');
+      const { recoverDecemberAlert } = await import('../services/notification-service.js');
+      const lock = await acquireMonitoringLock();
+      if (!lock) return { busy: true };
+      try {
+        return await recoverDecemberAlert({ assertHeld: () => {
+          lock.assertHeld();
+          if (!recoveryAuthorized(request)) throw new Error('Recovery authorization expired');
+        } });
+      } finally {
+        await lock.release();
+      }
+    });
+    return Response.json(result, { status: result.busy ? 503 : 200 });
+  } catch {
+    // An interrupted SMTP submission is reconciled from the existing durable journal.
+    return Response.json({ result: 'reconcile-recovery-journal' }, { status: 503 });
+  } finally {
+    recoveryOrScheduleBusy = false;
+  }
+} };
