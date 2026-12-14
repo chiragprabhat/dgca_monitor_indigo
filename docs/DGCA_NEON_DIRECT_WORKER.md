@@ -139,6 +139,8 @@ Before SMTP, the worker locks the update and verifies that no notification histo
 
 Deploy only between slots. Verify the first scheduled invocation and heartbeat before submitting the one authorized request. After the attempt, confirm the journal is consumed and verify the next scheduled invocation. If the revision affects ordinary monitoring, restore the archived deployment `11` ZIP with SHA-256 `9f8d689602d42656a298acee3edb933b0e7322ee1dc7d5714924422896d95fbf` and clear the two recovery environment keys while retaining the original trigger and email cutoffs. Preserve the journal and notification history even after rollback. Gmail SMTP acceptance and inbox receipt are separate checks.
 
+At 23:38 IST on December 14, deployment `12` rejected the authorized recovery HTTP request before opening the delivery path. Production reconciliation found no claim, journal or notification history for the alert. A credential-free Function on deployment-test showed that Neon forwards the authorization header and represents a bodyless POST as a stream with zero bytes. The corrected worker checks the bytes rather than the presence of a stream. Requests carrying any payload remain ineligible. The isolated probe was removed.
+
 ### Scheduled production verification
 
 | December 14 slot (IST) | Successful log and heartbeat | Tenders / Announcements / Regulation / Guidance | Function wall time | PostgreSQL idle observed (IST) |

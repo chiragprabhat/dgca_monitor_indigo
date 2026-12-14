@@ -4,13 +4,13 @@ import test from 'node:test';
 import axios from 'axios';
 import nodemailer from 'nodemailer';
 import { fixture, fixtureUrl } from '../test-support/recipient-fixture.js';
-import { recoveryAuthorized } from '../src/scripts/neon-worker.js';
+import { emptyRecoveryBody, recoveryAuthorized } from '../src/scripts/neon-worker.js';
 import { decemberRecovery, eligibleDecemberRecovery, eligiblePublication } from '../src/services/recipient-delivery-service.js';
 
 const activation = '2026-11-28T17:15:20.558Z';
 const policy = '2026-12-14T16:50:57.294Z';
 
-test('recovery HTTP permission is a bounded, payload-free capability', () => {
+test('recovery HTTP permission is bounded and accepts only zero body bytes', async () => {
   const token = 'a'.repeat(64);
   const now = Date.parse('2026-12-14T22:00:00Z');
   const env = {
@@ -25,7 +25,15 @@ test('recovery HTTP permission is a bounded, payload-free capability', () => {
   assert.equal(recoveryAuthorized(request('POST', token), {}, now), false);
   assert.equal(recoveryAuthorized(request('POST', 'b'.repeat(64)), env, now), false);
   assert.equal(recoveryAuthorized(request('GET', token), env, now), false);
-  assert.equal(recoveryAuthorized(request('POST', token, '{}'), env, now), false);
+  assert.equal(await emptyRecoveryBody(request('POST', token)), true);
+  assert.equal(await emptyRecoveryBody(request('POST', token, '{}')), false);
+  const streamedEmpty = new Request('https://example.invalid/recover-december-10', {
+    method: 'POST', duplex: 'half', headers: { authorization: 'Bearer ' + token },
+    body: new ReadableStream({ start(controller) { controller.close(); } }),
+  });
+  assert.ok(streamedEmpty.body);
+  assert.equal(await emptyRecoveryBody(streamedEmpty), true);
+  assert.equal(recoveryAuthorized(streamedEmpty, env, now), true);
 });
 
 test('one historical alert consumes its durable authorization before submission', { skip: !fixtureUrl }, async t => {

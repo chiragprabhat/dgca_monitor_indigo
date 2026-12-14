@@ -128,15 +128,35 @@ export function recoveryAuthorized(request, env = process.env, now = Date.now())
   const expected = env.NEON_DECEMBER_RECOVERY_SHA256;
   const token = request.headers.get('authorization')?.match(/^Bearer ([A-Fa-f0-9]{64})$/)?.[1];
   const expires = Date.parse(env.NEON_DECEMBER_RECOVERY_EXPIRES_AT);
-  return request.method === 'POST' && !request.body && !!token && /^[a-f0-9]{64}$/.test(expected ?? '') &&
+  return request.method === 'POST' && !!token && /^[a-f0-9]{64}$/.test(expected ?? '') &&
     Number.isFinite(expires) && expires > now && expires - now <= 3_600_000 &&
     timingSafeEqual(createHash('sha256').update(token).digest(), Buffer.from(expected, 'hex'));
+}
+
+export async function emptyRecoveryBody(request) {
+  if (!request.body) return true;
+  // Neon supplies a stream even for a POST with zero body bytes.
+  const reader = request.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      if (value.byteLength) {
+        await reader.cancel();
+        return false;
+      }
+    }
+  } catch {
+    return false;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 let recoveryOrScheduleBusy = false;
 export default { async fetch(request) {
   const recovery = new URL(request.url).pathname === '/recover-december-10';
-  if (recovery && (!enabled() || !recoveryAuthorized(request))) {
+  if (recovery && (!enabled() || !recoveryAuthorized(request) || !await emptyRecoveryBody(request))) {
     return Response.json({ result: 'unauthorized' }, { status: 401 });
   }
   // One Neon isolate shares its database pool across requests.
