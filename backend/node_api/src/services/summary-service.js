@@ -5,6 +5,7 @@ import { createLogger } from '../utils/logger.js';
 import { classifyPriority, extractDeadline } from './priority-service.js';
 import { getSettings } from './settings-service.js';
 import { isBasicSummarySentence } from './basic-summary-text.js';
+import { checkWorkerDeadline } from './worker-deadline.js';
 
 const logger = createLogger('summary-service');
 
@@ -102,6 +103,19 @@ export async function analyzePublication(update, pdf, options = {}) {
   }
 
   return basicAnalysis(update, text);
+}
+
+export async function analyzeAlert(update, pdf, options, summarize = analyzePublication) {
+  try {
+    const analysis = await summarize(update, pdf, options);
+    return options.metadataFallback && !pdf?.text?.trim() ? { ...analysis, metadataOnly: true } : analysis;
+  } catch (error) {
+    checkWorkerDeadline();
+    if (!options.metadataFallback) throw error;
+    logger.warn('Using metadata-only summary after analysis failed', { id: update.id });
+    return { ...basicAnalysis(update, ''), metadataOnly: true,
+      summary: 'An automatic summary was unavailable. See the official DGCA document for the publication details.' };
+  }
 }
 
 async function tryClaude(update, pdf) {

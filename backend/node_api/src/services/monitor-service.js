@@ -2,15 +2,15 @@ import { scrapeAllSections } from '../scrapers/dgca-scraper.js';
 import { saveUpdate, getPendingEmailUpdates, getUnanalyzedUpdates, saveAnalysis, savePdfText, setEmailStatus, logMonitoringRun } from './state-service.js';
 import { sendNotification, initializeEmailService, isEmailEnabled } from './notification-service.js';
 import { fetchPdfWithText } from './pdf-service.js';
-import { analyzePublication, formatDate } from './summary-service.js';
+import { analyzeAlert, analyzePublication, formatDate } from './summary-service.js';
 import { todayIST } from './priority-service.js';
 import { getSettings } from './settings-service.js';
 import { acquireMonitoringLock, getDatabase } from '../config/database.js';
 import { createLogger } from '../utils/logger.js';
 import { compareWithPrevious } from './revision-service.js';
 import { monitoringSmokeTest } from '../config/monitoring-smoke-context.js';
-import { checkWorkerDeadline } from './worker-deadline.js';
-import { activationTime, eligiblePublication } from './recipient-delivery-service.js';
+import { checkWorkerDeadline, withinWorkerDeadline } from './worker-deadline.js';
+import { activationTime, detectionPolicyTime, eligiblePublication, getTransientRetryUpdates } from './recipient-delivery-service.js';
 
 const logger = createLogger('monitor-service');
 
@@ -51,10 +51,13 @@ export async function checkForUpdates({ scheduledSlot, onScheduledStart } = {}) 
     await initializeEmailService();
 
     const strict = process.env.DGCA_ACTIONS_WORKER === '1' || process.env.DGCA_NEON_RUNTIME === '1';
+    const neon = process.env.DGCA_NEON_RUNTIME === '1';
+    const cutoff = activationTime();
+    const forwardPolicy = neon && detectionPolicyTime(cutoff) !== null;
     const scrapeResult = await scrapeAllSections({ strict });
     sectionResults = scrapeResult.sectionResults;
     lock.assertHeld();
-    if (!scrapeResult.success) {
+    if (!scrapeResult.success && !forwardPolicy) {
       logger.error('Scraping failed', { error: scrapeResult.error });
       // An incomplete snapshot is diagnostic only. Skip publication processing and delivery.
       const observedItems = sectionResults?.regulation === 'partial' ? scrapeResult.items.length : 0;
@@ -62,24 +65,33 @@ export async function checkForUpdates({ scheduledSlot, onScheduledStart } = {}) 
       return { success: false, error: scrapeResult.error, ...(sectionResults && { sectionResults }) };
     }
 
+    const items = scrapeResult.success ? scrapeResult.items : scrapeResult.items.filter(item =>
+      Number.isSafeInteger(sectionResults?.[item.section]) && sectionResults[item.section] > 0);
     const newIds = [];
-    for (const item of scrapeResult.items) {
+    for (const item of items) {
       lock.assertHeld();
       const result = await saveUpdate(item, { preserveExisting: strict });
       if (result.isNew) newIds.push(result.id);
     }
-    logger.info(`Scraped ${scrapeResult.items.length} items, ${newIds.length} new`);
+    logger.info(`Verified ${items.length} listings, ${newIds.length} new`, { complete: scrapeResult.success });
 
     // Rows without an email decision include this cycle's new ones and any left by an interrupted cycle.
     const pending = await getPendingEmailUpdates();
     if (pending.length > newIds.length) logger.info(`Resuming ${pending.length - newIds.length} publication(s) left unsent by an earlier cycle`);
     let notificationsSent = 0;
-    const cutoff = activationTime();
-    for (const update of pending) {
-      if (process.env.DGCA_NEON_RUNTIME === '1' && cutoff !== null && !eligiblePublication(update, cutoff)) continue;
+    const retry = forwardPolicy ? (await getTransientRetryUpdates(cutoff)).slice(0, 4) : [];
+    const ready = forwardPolicy ? pending.filter(update => eligiblePublication(update, cutoff)).slice(0, 8) : pending;
+    const work = [...ready.map(update => ({ update, retry: false })),
+      ...retry.map(update => ({ update, retry: true }))];
+    for (const item of work) {
+      const { update } = item;
+      if (neon && cutoff !== null && !eligiblePublication(update, cutoff)) {
+        if (newIds.includes(update.id)) logger.info('Alert excluded by the delivery window or policy', { id: update.id });
+        continue;
+      }
       lock.assertHeld();
       try {
-        if (await processNewUpdate(update, lock.assertHeld, strict)) notificationsSent++;
+        if (await processNewUpdate(update, lock.assertHeld, strict, { forwardPolicy, retry: item.retry })) notificationsSent++;
       } catch (error) {
         checkWorkerDeadline();
         logger.warn('Processing failed, will retry next cycle', { id: update.id, error: error.message });
@@ -90,6 +102,11 @@ export async function checkForUpdates({ scheduledSlot, onScheduledStart } = {}) 
     await backfillAnalysis(BACKFILL_PER_CYCLE);
 
     const duration = Date.now() - startTime;
+    if (!scrapeResult.success) {
+      await logMonitoringRun('failed', items.length, newIds.length, duration, scrapeResult.error);
+      return { success: false, error: scrapeResult.error, sectionResults, itemsFound: items.length,
+        newItems: newIds.length, notificationsSent, duration };
+    }
     logger.info(`Monitoring cycle complete: ${scrapeResult.items.length} items, ${newIds.length} new, ${notificationsSent} notifications sent in ${duration}ms`);
     await logMonitoringRun('success', scrapeResult.items.length, newIds.length, duration);
 
@@ -113,27 +130,36 @@ export async function checkForUpdates({ scheduledSlot, onScheduledStart } = {}) 
 }
 
 // Analyses one newly detected publication and emails it if it was published today. Returns true if emailed.
-async function processNewUpdate(update, assertHeld, strict) {
-  const { pdf, analysis } = await analyze(update, strict ? { assertHeld } : undefined);
+async function processNewUpdate(update, assertHeld, strict, { forwardPolicy, retry }) {
+  const { pdf, analysis } = await analyze(update, { ...(strict && { assertHeld }), metadataFallback: forwardPolicy });
   const title = update.title.slice(0, 80);
   const stored = await getDatabase().prepare('SELECT * FROM updates WHERE id = $1').get(update.id);
-  const revision = await compareWithPrevious(stored);
+  let revision;
+  try {
+    revision = forwardPolicy
+      ? await withinWorkerDeadline(8_000, () => compareWithPrevious(stored))
+      : await compareWithPrevious(stored);
+  } catch (error) {
+    checkWorkerDeadline();
+    if (!forwardPolicy) throw error;
+    logger.warn('Sending alert without revision comparison', { id: update.id });
+  }
   if (revision) logger.info(`"${title}" revises "${revision.previous.title.slice(0, 60)}" (${revision.stats ? `${revision.stats.added} added, ${revision.stats.removed} removed` : 'text not comparable'})`);
 
   if (monitoringSmokeTest()) return false;
 
   if (!await isEmailEnabled()) {
-    await setEmailStatus(update.id, 'not sent - email notifications disabled');
+    if (!retry) await setEmailStatus(update.id, 'not sent - email notifications disabled');
     return false;
   }
 
   const settings = await getSettings();
   if (!settings.categories.includes(update.section)) {
-    await setEmailStatus(update.id, `not sent - ${SECTION_LABELS[update.section] || update.section} alerts are off in Settings`);
+    if (!retry) await setEmailStatus(update.id, `not sent - ${SECTION_LABELS[update.section] || update.section} alerts are off in Settings`);
     return false;
   }
   if (PRIORITY_RANK[analysis.priority] < PRIORITY_RANK[settings.minPriority]) {
-    await setEmailStatus(update.id, `not sent - ${analysis.priority.toUpperCase()} priority is below the ${settings.minPriority.toUpperCase()} minimum in Settings`);
+    if (!retry) await setEmailStatus(update.id, `not sent - ${analysis.priority.toUpperCase()} priority is below the ${settings.minPriority.toUpperCase()} minimum in Settings`);
     return false;
   }
 
@@ -145,7 +171,11 @@ async function processNewUpdate(update, assertHeld, strict) {
     return false;
   }
 
-  const result = await sendNotification({ ...update, revision }, { analysis, pdf, assertHeld, automatic: true });
+  const result = await sendNotification({ ...update, revision }, { analysis, pdf, assertHeld, automatic: true, retry });
+  if (forwardPolicy && !result.alreadyAttempted) {
+    logger.info('Publication alert outcome', { id: update.id, retry, accepted: result.accepted ?? 0,
+      total: result.total ?? 0, tracked: result.tracked === true, success: result.success });
+  }
   if (result.alreadyAttempted) return false;
   if (process.env.DGCA_NEON_RUNTIME !== '1') {
     await setEmailStatus(update.id, result.success ? `sent ${new Date().toISOString()}` : `failed - ${result.error}`);
@@ -155,14 +185,20 @@ async function processNewUpdate(update, assertHeld, strict) {
 
 async function analyze(update, options = {}) {
   const pdfUrl = parseFirstUrl(update.pdf_urls);
-  const pdf = await fetchPdfWithText(pdfUrl);
+  let pdf;
+  try {
+    pdf = options.metadataFallback
+      ? await withinWorkerDeadline(25_000, () => fetchPdfWithText(pdfUrl))
+      : await fetchPdfWithText(pdfUrl);
+  } catch (error) {
+    checkWorkerDeadline();
+    if (!options.metadataFallback) throw error;
+    logger.warn('Using publication link after PDF processing timed out', { id: update.id });
+  }
   options.assertHeld?.();
   await savePdfText(update.id, pdf ? pdf.text : '', pdf ? pdf.pageCount : null);
-  const analysis = await analyzePublication(
-    { section: update.section, title: update.title, publicationDate: update.publication_date },
-    pdf,
-    options
-  );
+  const metadata = { id: update.id, section: update.section, title: update.title, publicationDate: update.publication_date };
+  const analysis = await analyzeAlert(metadata, pdf, options);
   options.assertHeld?.();
   await saveAnalysis(update.id, analysis);
   if (!options.quiet) logger.info(`Analysed [${analysis.priority.toUpperCase()}] ${update.title.slice(0, 80)} (${analysis.source})`);

@@ -8,7 +8,7 @@ import { formatDate } from './summary-service.js';
 import { getSettings } from './settings-service.js';
 import { getTrustedCAs } from '../utils/system-ca.js';
 import { parseRevision } from './revision-service.js';
-import { activationTime, claimRecipients, classifyDelivery, eligiblePublication, recordDelivery, savedEmailEnabled } from './recipient-delivery-service.js';
+import { activationTime, claimRecipients, classifyDelivery, detectionPolicyTime, eligiblePublication, recordDelivery, savedEmailEnabled } from './recipient-delivery-service.js';
 
 const logger = createLogger('notification-service');
 
@@ -177,7 +177,9 @@ async function sendTrackedNotification(update, { analysis, pdf, automatic, retry
   if (!await isEmailEnabled() || !eligiblePublication(update, activationTime())) {
     return { success: false, skipped: true, error: 'Email is disabled or publication is outside the activation window' };
   }
-  if (automatic && retry) return { success: false, skipped: true, error: 'Recipient retries require operator approval' };
+  if (automatic && retry && detectionPolicyTime(activationTime()) === null) {
+    return { success: false, skipped: true, error: 'Automatic recipient retry policy is inactive' };
+  }
   const settings = await getSettings();
   const recipients = [...new Set(settings.recipients.map(address => address.toLowerCase()))];
   if (!recipients.length || recipients.some(address => !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(address))) {
@@ -208,7 +210,8 @@ async function sendTrackedNotification(update, { analysis, pdf, automatic, retry
   } catch (failure) {
     error = failure;
   }
-  const result = await recordDelivery(update.id, attempt, classifyDelivery(attempt.addresses, info, error));
+  const smtpCode = SAFE_SMTP_CODES.has(error?.code) ? error.code : undefined;
+  const result = await recordDelivery(update.id, attempt, classifyDelivery(attempt.addresses, info, error), smtpCode);
   return { ...result, tracked: true, ...(result.success ? {} : { error: 'One or more recipients require delivery review' }) };
 }
 
@@ -287,7 +290,8 @@ export function renderEmail(update, analysis) {
     ? `${formatDate(deadline)}${days !== null && days >= 0 ? ` (${days} day${days === 1 ? '' : 's'} left)` : ''}`
     : '';
   const source = analysis?.source || update.summary_source || '';
-  const sourceText = source.startsWith('claude') ? 'AI summary (Claude)'
+  const sourceText = analysis?.metadataOnly ? 'Publication metadata only. Read the official document for details.'
+    : source.startsWith('claude') ? 'AI summary (Claude)'
     : source.startsWith('ollama') ? 'AI summary (local model)'
     : 'Automatic summary from the PDF text - please verify against the document';
 
