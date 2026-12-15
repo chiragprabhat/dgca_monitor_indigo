@@ -141,6 +141,14 @@ Deploy only between slots. Verify the first scheduled invocation and heartbeat b
 
 At 23:38 IST on December 14, deployment `12` rejected the authorized recovery HTTP request before opening the delivery path. Production reconciliation found no claim, journal or notification history for the alert. A credential-free Function on deployment-test showed that Neon forwards the authorization header and represents a bodyless POST as a stream with zero bytes. The corrected worker checks the bytes rather than the presence of a stream. Requests carrying any payload remain ineligible. The isolated probe was removed.
 
+The corrected package, from source revision `ba9706e207860b5eda37b9f1ba8ec6a2d7e9041d`, was deployed as `13`. Its ZIP SHA-256 is `0f476ca7c4bccad3dfce91dbbd25aaae16e8a9fd9f66a4ae8a5854b13de87a58`. It passed 23 focused regression tests before the request-stream correction and nine focused checks after that correction, including deployment-test PostgreSQL fixtures with mocked SMTP. Deployment `13` completed scheduled monitoring, including the 19:07 IST slot on December 15, with ten listings in each section. Deployment `14` reused the same package and refreshed only the expired recovery capability.
+
+At **19:17:25.788 IST on December 15, 2026** (`2026-12-15T13:47:25.788Z`), deployment `14` submitted the authorized alert to the two approved recipients in one SMTP transaction. Gmail accepted both independently. Notification records `4` and `5` are `sent` and the recipient journal records one accepted attempt for each address under Message-ID `<dgca-delayed-6a182880-af49-4c3f-b837-3a7563d7483a@gmail.com>`. The journal consumed the authorization before submission. Its short-lived capability expires at 19:28:02 IST. No duplicate or retry is authorized. The previous historical rows matched the read-only baseline.
+
+The operator confirmed one copy arrived in each Gmail inbox and both PDF attachments opened.
+
+The 19:37 IST scheduled run on deployment `14` completed once in 15.235 seconds. Monitoring log `891`, the heartbeat and both durable slot claims matched the slot. All four primary DGCA sections returned ten listings each, with zero new publications. The recovery capability had expired, the publication's status remained `sent` and history and journals still showed exactly one accepted attempt per recipient. The saved email setting remained enabled for ordinary alerts, and neither automatic eligibility cutoff changed. Vercel remained on the existing READY website deployment.
+
 ### Scheduled production verification
 
 | December 14 slot (IST) | Successful log and heartbeat | Tenders / Announcements / Regulation / Guidance | Function wall time | PostgreSQL idle observed (IST) |
